@@ -49,7 +49,14 @@ PLAN_SCHEMA = {
     "type": "object",
     "properties": {
         "action": {"type": "string", "enum": ["news", "brief", "answer"]},
-        "queries": {"type": "array", "items": {"type": "object"}},
+        "queries": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"q": {"type": "string"}, "hl": {"type": "string"}, "gl": {"type": "string"}},
+                "required": ["q"],
+            },
+        },
         "days": {"type": "integer"},
         "max_items": {"type": "integer"},
         "reply_language": {"type": "string", "enum": ["French", "English"]},
@@ -140,11 +147,15 @@ def google_news_url(q: str, hl: str, gl: str, days: int) -> str:
 
 
 def search(plan: dict) -> list[dict]:
-    days = max(1, min(int(plan.get("days", 7)), 30))
+    days = max(1, min(int(plan.get("days") or 7), 30))
     since = datetime.now(timezone.utc) - timedelta(days=days, hours=2)
     found: dict[str, dict] = {}
-    for q in plan.get("queries", [])[:3]:
-        url = google_news_url(q["q"], q.get("hl", "en-US"), q.get("gl", "US"), days)
+    for q in (plan.get("queries") or [])[:3]:
+        if isinstance(q, str):
+            q = {"q": q}
+        if not isinstance(q, dict) or not q.get("q"):
+            continue
+        url = google_news_url(q["q"], q.get("hl") or "en-US", q.get("gl") or "US", days)
         for item in brief.fetch_feed(url, "request", since):
             found[item["id"]] = item
     return sorted(found.values(), key=lambda i: i["published"], reverse=True)[:80]
@@ -164,7 +175,7 @@ def answer_news(request: str, plan: dict) -> None:
     )
     voice_rule = ('"a spoken version, 200 to 350 words, radio style, no URLs or symbols"'
                   if plan.get("voice") else '""')
-    max_items = max(3, min(int(plan.get("max_items", 8)), 15))
+    max_items = max(3, min(int(plan.get("max_items") or 8), 15))
     out = brief.ask_claude_structured(
         SUMMARY_SYSTEM.format(language=language),
         SUMMARY_PROMPT.format(request=request, topic=plan.get("topic", ""), max_items=max_items,
@@ -176,13 +187,18 @@ def answer_news(request: str, plan: dict) -> None:
 
     e = html.escape
     lines = [f"<b>📰 {e(plan.get('topic', 'News'))}</b>", f"<i>{e(out.get('takeaway', ''))}</i>"]
-    for n, it in enumerate(out.get("items", [])[:max_items], 1):
-        lines.append(f"{n}. <a href=\"{e(it['link'], quote=True)}\">{e(it['title'])}</a>\n   {e(it['why'])}")
+    for n, it in enumerate([x for x in out.get("items", []) if isinstance(x, dict) and x.get("title")][:max_items], 1):
+        link = str(it.get("link", ""))
+        title = f"<a href=\"{e(link, quote=True)}\">{e(it['title'])}</a>" if link.startswith("http") else e(it["title"])
+        lines.append(f"{n}. {title}\n   {e(str(it.get('why', '')))}")
     lines.append(f"<i>{len(items)} articles scanned</i>")
     reply("\n\n".join(lines))
 
     if plan.get("voice") and out.get("voice_script"):
-        brief.send_voice(out["voice_script"], f"🎧 {plan.get('topic', 'News')}", VOICES.get(language))
+        try:
+            brief.send_voice(out["voice_script"], f"🎧 {plan.get('topic', 'News')}", VOICES.get(language))
+        except Exception as exc:
+            print(f"[warn] voice failed: {exc}", file=sys.stderr)
 
 
 # ---------------------------------------------------------------- routing
@@ -206,8 +222,11 @@ def handle(message: dict) -> None:
         brief.run_daily(dry=False)
         return
 
-    typing()
-    today = datetime.now().strftime("%A, %B %d, %Y")
+    try:
+        typing()
+    except requests.RequestException:
+        pass
+    today = datetime.now(brief.TZ).strftime("%A, %B %d, %Y")
     plan = brief.ask_claude_structured(
         PLANNER_SYSTEM.format(today=today), text, "news_plan", PLAN_SCHEMA, max_tokens=600
     )
@@ -216,7 +235,6 @@ def handle(message: dict) -> None:
         reply("☀️ Building your brief, about a minute...")
         brief.run_daily(dry=False)
     elif action == "news":
-        typing()
         answer_news(text, plan)
     else:
         reply(html.escape(plan.get("text", "I did not understand. Send /help for examples.")))

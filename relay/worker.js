@@ -8,8 +8,32 @@
 //   WEBHOOK_SECRET      any random string (letters, numbers, _ or -), also used in setWebhook
 //   GITHUB_TOKEN        fine-grained token with "Actions: Read and write" on the morning-brief repo
 //   GITHUB_REPO         YOUR_USERNAME/morning-brief
+//
+// Optional, for on-time briefs (GitHub's own schedule often runs hours late or skips runs):
+// Worker -> Settings -> Triggers -> Cron Triggers -> add "13 11 * * *" (daily brief) and "*/30 * * * *" (alerts).
+// The scheduled() handler below then starts the morning-brief workflow at those exact times.
+
+const DAILY_CRON = "13 11 * * *";
+
+function dispatch(env, workflow, inputs) {
+  return fetch(`https://api.github.com/repos/${env.GITHUB_REPO}/actions/workflows/${workflow}/dispatches`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "morning-brief-relay",
+    },
+    body: JSON.stringify({ ref: "main", inputs }),
+  });
+}
 
 export default {
+  async scheduled(event, env, ctx) {
+    const mode = event.cron === DAILY_CRON ? "daily" : "alerts";
+    ctx.waitUntil(dispatch(env, "brief.yml", { mode }));
+  },
+
   async fetch(request, env) {
     if (request.method !== "POST") return new Response("Morning Brief relay is running.");
 
@@ -35,19 +59,7 @@ export default {
       return new Response("ok");
     }
 
-    const gh = await fetch(
-      `https://api.github.com/repos/${env.GITHUB_REPO}/actions/workflows/chat.yml/dispatches`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${env.GITHUB_TOKEN}`,
-          Accept: "application/vnd.github+json",
-          "X-GitHub-Api-Version": "2022-11-28",
-          "User-Agent": "morning-brief-relay",
-        },
-        body: JSON.stringify({ ref: "main", inputs: { message: msg.text.slice(0, 2000) } }),
-      }
-    );
+    const gh = await dispatch(env, "chat.yml", { message: msg.text.slice(0, 2000) });
 
     const quiet = /^\/(start|help)\b/.test(msg.text);
     if (!gh.ok) {

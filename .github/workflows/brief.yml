@@ -2,7 +2,8 @@ name: morning-brief
 
 on:
   schedule:
-    - cron: "0 12 * * *"      # daily brief: 12:00 UTC = 6:00 AM Central (winter), 7:00 AM in summer
+    # Off the top of the hour on purpose: GitHub drops or delays many ":00" schedules at peak load.
+    - cron: "13 11 * * *"     # daily brief: 11:13 UTC = 5:13 AM Central (winter), 6:13 AM in summer
     - cron: "*/30 * * * *"    # urgent alert check every 30 minutes (use "0 * * * *" for hourly)
   workflow_dispatch:          # "Run workflow" button for manual tests
     inputs:
@@ -34,7 +35,7 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "mode=${{ inputs.mode }}" >> "$GITHUB_OUTPUT"
-          elif [ "${{ github.event.schedule }}" = "0 12 * * *" ]; then
+          elif [ "${{ github.event.schedule }}" = "13 11 * * *" ]; then
             echo "mode=daily" >> "$GITHUB_OUTPUT"
           else
             echo "mode=alerts" >> "$GITHUB_OUTPUT"
@@ -44,7 +45,9 @@ jobs:
         run: |
           # ffmpeg is only needed for the voice note, so alert runs skip it and finish faster
           if [ "${{ steps.mode.outputs.mode }}" = "daily" ]; then
-            sudo apt-get install -y -qq ffmpeg > /dev/null
+            # refresh the package index first: without it the runner's stale index makes the install 404
+            sudo apt-get update -qq > /dev/null
+            sudo apt-get install -y -qq --no-install-recommends ffmpeg > /dev/null || echo "::warning::ffmpeg missing, sending audio file instead of voice note"
           fi
           pip install -q -r requirements.txt
 
@@ -61,4 +64,8 @@ jobs:
           git config user.name "morning-brief-bot"
           git config user.email "actions@users.noreply.github.com"
           git add state/seen.json
-          git diff --cached --quiet || (git commit -q -m "update alert state [skip ci]" && git push -q)
+          if ! git diff --cached --quiet; then
+            git commit -q -m "update alert state [skip ci]"
+            # main may have moved during the run (a code push); rebase instead of failing
+            for i in 1 2 3; do git pull -q --rebase origin main && git push -q && break; sleep 5; done
+          fi

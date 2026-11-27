@@ -13,6 +13,7 @@ Environment variables (set as GitHub Actions secrets):
 from __future__ import annotations
 
 import asyncio
+import calendar
 import hashlib
 import html
 import json
@@ -25,6 +26,7 @@ import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import feedparser
 import requests
@@ -34,6 +36,7 @@ ROOT = Path(__file__).parent
 STATE_FILE = ROOT / "state" / "seen.json"
 CONFIG = yaml.safe_load((ROOT / "config.yaml").read_text())
 MODEL = os.getenv("CLAUDE_MODEL", "claude-haiku-5-5")
+TZ = ZoneInfo(os.getenv("BRIEF_TZ", "America/Chicago"))
 UA = {"User-Agent": "morning-brief/1.0 (personal news digest)"}
 TG_LIMIT = 4000  # Telegram caps messages at 4096 chars
 
@@ -58,7 +61,8 @@ def fetch_feed(url: str, section: str, since: datetime) -> list[dict]:
         stamp = e.get("published_parsed") or e.get("updated_parsed")
         if not stamp:
             continue
-        published = datetime.fromtimestamp(time.mktime(stamp), tz=timezone.utc)
+        # feedparser gives UTC struct_time; timegm (not mktime) keeps it UTC on any machine
+        published = datetime.fromtimestamp(calendar.timegm(stamp), tz=timezone.utc)
         if published < since:
             continue
         summary = re.sub(r"<[^>]+>", " ", e.get("summary", ""))
@@ -200,34 +204,60 @@ def ask_claude_structured(
         },
         timeout=180,
     )
-    resp.raise_for_status()
+    if not resp.ok:
+        raise requests.HTTPError(f"Anthropic API {resp.status_code}: {resp.text[:300]}", response=resp)
     for block in resp.json().get("content", []):
         if block.get("type") == "tool_use" and block.get("name") == tool_name:
             return block["input"]
     raise ValueError(f"Claude did not return structured data for {tool_name}")
 
 
+ITEM_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "why": {"type": "string"},
+        "link": {"type": "string"},
+    },
+    "required": ["title", "why", "link"],
+}
+
 BRIEF_SCHEMA = {
     "type": "object",
     "properties": {
         "headline": {"type": "string"},
-        "sections": {"type": "array", "items": {"type": "object"}},
+        "sections": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}, "items": {"type": "array", "items": ITEM_SCHEMA}},
+                "required": ["name", "items"],
+            },
+        },
         "voice_script": {"type": "string"},
     },
     "required": ["headline", "sections", "voice_script"],
 }
 
+# Tool input schemas must be objects, so the list of scores is wrapped in {"scores": [...]}.
+# (A bare "array" schema made every alert call fail with HTTP 400, so no alert was ever sent.)
 ALERT_SCHEMA = {
-    "type": "array",
-    "items": {
-        "type": "object",
-        "properties": {
-            "id": {"type": "string"},
-            "score": {"type": "integer"},
-            "alert": {"type": "string"},
+    "type": "object",
+    "properties": {
+        "scores": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "score": {"type": "integer"},
+                    "alert": {"type": "string"},
+                },
+                "required": ["id", "score", "alert"],
+            },
         },
-        "required": ["id", "score", "alert"],
     },
+    "required": ["scores"],
 }
 
 
@@ -261,7 +291,7 @@ low. Be strict: a false alarm costs more than a late one. Never use em dashes.""
 ALERT_PROMPT = """Score each item. Already alerted recently (do not re-alert the same story):
 {recent}
 
-Return ONLY a JSON list: [{{"id": str, "score": int, "alert": str}}]
+Return {{"scores": [{{"id": str, "score": int, "alert": str}}]}} with one entry per item.
 "alert" is two short sentences in {language}: what happened, and what to do or watch (empty if score < 8).
 
 Items:
@@ -286,7 +316,15 @@ def tg(method: str, data: dict, files: dict | None = None, dry: bool = False) ->
 
 def send_text(text: str, dry: bool = False, silent: bool = False) -> None:
     chunks, current = [], ""
+    blocks = []
     for block in text.split("\n\n"):  # split on paragraph boundaries so HTML tags stay intact
+        while len(block) > TG_LIMIT:  # a single huge paragraph: cut on line breaks
+            cut = block.rfind("\n", 0, TG_LIMIT)
+            cut = cut if cut > 0 else TG_LIMIT
+            blocks.append(block[:cut])
+            block = block[cut:].lstrip("\n")
+        blocks.append(block)
+    for block in blocks:
         if len(current) + len(block) + 2 > TG_LIMIT and current:
             chunks.append(current)
             current = ""
@@ -304,13 +342,19 @@ def send_text(text: str, dry: bool = False, silent: bool = False) -> None:
 
 def render_brief(brief: dict, today: str) -> str:
     e = html.escape
-    parts = [f"<b>☀️ Morning Brief · {e(today)}</b>", f"<i>{e(brief['headline'])}</i>"]
-    for section in brief["sections"]:
-        if not section.get("items"):
+    parts = [f"<b>☀️ Morning Brief · {e(today)}</b>", f"<i>{e(brief.get('headline', ''))}</i>"]
+    for section in brief.get("sections") or []:
+        if not isinstance(section, dict) or not section.get("items"):
             continue
-        lines = [f"<b>{e(section['name'])}</b>"]
+        lines = [f"<b>{e(str(section.get('name', '')))}</b>"]
         for it in section["items"]:
-            lines.append(f"• <a href=\"{e(it['link'], quote=True)}\">{e(it['title'])}</a>\n  {e(it['why'])}")
+            if not isinstance(it, dict) or not it.get("title"):
+                continue
+            title, why, link = e(str(it["title"])), e(str(it.get("why", ""))), str(it.get("link", ""))
+            if link.startswith("http"):
+                lines.append(f"• <a href=\"{e(link, quote=True)}\">{title}</a>\n  {why}")
+            else:
+                lines.append(f"• {title}\n  {why}")
         parts.append("\n".join(lines))
     return "\n\n".join(parts)
 
@@ -354,7 +398,7 @@ def run_daily(dry: bool) -> None:
         if per_section[i["section"]] <= 35:
             balanced.append(i)
     items = balanced
-    today = datetime.now().strftime("%A, %B %d, %Y")
+    today = datetime.now(TZ).strftime("%A, %B %d, %Y")
     if not items:
         send_text(f"<b>☀️ Morning Brief · {today}</b>\n\nNo new items from your feeds today.", dry)
         return
@@ -383,10 +427,16 @@ def run_daily(dry: bool) -> None:
         return
 
     send_text(render_brief(brief, today), dry)
+    script = (brief.get("voice_script") or "").strip()
     if dry:
-        print("\n===== voice script =====\n" + brief["voice_script"])
+        print("\n===== voice script =====\n" + script)
         return
-    send_voice(brief["voice_script"], f"🎧 Audio brief · {today}")
+    if not script:
+        return
+    try:  # the written brief is already delivered; a TTS hiccup should not fail the whole run
+        send_voice(script, f"🎧 Audio brief · {today}")
+    except Exception as exc:
+        print(f"[warn] voice note failed: {exc}", file=sys.stderr)
 
 
 def run_alerts(dry: bool) -> None:
@@ -411,7 +461,7 @@ def run_alerts(dry: bool) -> None:
     try:
         scores = ask_claude_structured(ALERT_SYSTEM, ALERT_PROMPT.format(
             recent=recent, language=CONFIG["brief"]["language"], items=listing,
-        ), "alert_scores", ALERT_SCHEMA, max_tokens=2000)
+        ), "alert_scores", ALERT_SCHEMA, max_tokens=2000).get("scores")
         if not isinstance(scores, list):
             raise ValueError("Alert JSON is not a list")
     except (ValueError, json.JSONDecodeError, requests.RequestException) as exc:
@@ -421,15 +471,19 @@ def run_alerts(dry: bool) -> None:
 
     by_id = {i["id"]: i for i in candidates}
     for s in scores:
-        item = by_id.get(s.get("id"))
+        item = by_id.get(str(s.get("id", "")).strip())
         if not item:
             continue
         seen["scored"][item["id"]] = {"at": now}
-        if int(s.get("score", 0)) >= cfg["threshold"]:
+        try:
+            score = int(s.get("score", 0))
+        except (TypeError, ValueError):
+            score = 0
+        if score >= cfg["threshold"]:
             text = (
                 f"🚨 <b>{html.escape(item['title'])}</b>\n\n{html.escape(s.get('alert', ''))}\n\n"
                 f"<a href=\"{html.escape(item['link'], quote=True)}\">{html.escape(item['source'])}</a>"
-                f" · urgency {s['score']}/10"
+                f" · urgency {score}/10"
             )
             send_text(text, dry)
             seen["alerted"][item["id"]] = {"at": now, "title": item["title"]}

@@ -6,7 +6,7 @@ Your personal news desk on Telegram: AI, energy, Africa and security.
 
 | Part | Runs on | What you get |
 |---|---|---|
-| Daily brief | GitHub Actions, 6 AM Central | Written brief (AI x Energy, AI, Energy, Africa, Security) + voice note |
+| Daily brief | GitHub Actions, about 5:15 AM Central | Written brief (AI x Energy, AI, Energy, Africa, Security) + voice note |
 | Urgent alerts | GitHub Actions, every 30 min | 🚨 message only for big events (exchange hacks, exploited critical flaws, grid emergencies, blackouts) |
 | Chat | Free: Cloudflare + GitHub Actions (about 1 min reply) or Heroku (instant) | Ask anything in plain French or English, get a summary |
 
@@ -104,7 +104,10 @@ Local test without sending anything: `python brief.py daily --dry-run`
 - Voice (edge-tts) and Google News feeds: free
 
 ## Notes
-- GitHub schedules run in UTC and can start 5 to 20 minutes late.
+- GitHub schedules run in UTC and are best effort: under load they start hours late or get skipped
+  (this repo saw about 50 runs in 12 days instead of 576). For on-time runs, use the Cloudflare Worker
+  from step 4A as the clock: Worker → Settings → Triggers → Cron Triggers → add `13 11 * * *` (daily brief)
+  and `*/30 * * * *` (alerts). The Worker then starts the workflow at exactly those times.
 - `edge-tts` uses Microsoft Edge's free read-aloud voices. It is unofficial; if it breaks, swap `send_voice()`
   in `brief.py` for OpenAI or ElevenLabs TTS.
 - In chat, audio arrives as an audio file instead of a voice bubble (no ffmpeg there, to keep replies fast). Same content.
