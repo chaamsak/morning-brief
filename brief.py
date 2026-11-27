@@ -206,7 +206,10 @@ def ask_claude_structured(
     )
     if not resp.ok:
         raise requests.HTTPError(f"Anthropic API {resp.status_code}: {resp.text[:300]}", response=resp)
-    for block in resp.json().get("content", []):
+    body = resp.json()
+    if body.get("stop_reason") == "max_tokens":
+        raise ValueError(f"{tool_name}: output cut off at max_tokens={max_tokens}")
+    for block in body.get("content", []):
         if block.get("type") == "tool_use" and block.get("name") == tool_name:
             return block["input"]
     raise ValueError(f"Claude did not return structured data for {tool_name}")
@@ -222,21 +225,47 @@ ITEM_SCHEMA = {
     "required": ["title", "why", "link"],
 }
 
+SOURCE_SCHEMA = {
+    "type": "object",
+    "properties": {"name": {"type": "string"}, "link": {"type": "string"}},
+    "required": ["name", "link"],
+}
+
 BRIEF_SCHEMA = {
     "type": "object",
     "properties": {
         "headline": {"type": "string"},
+        "big_picture": {"type": "string"},
         "sections": {
             "type": "array",
             "items": {
                 "type": "object",
-                "properties": {"name": {"type": "string"}, "items": {"type": "array", "items": ITEM_SCHEMA}},
-                "required": ["name", "items"],
+                "properties": {
+                    "name": {"type": "string"},
+                    "trend": {"type": "string"},
+                    "points": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "text": {"type": "string"},
+                                "sources": {"type": "array", "items": SOURCE_SCHEMA},
+                            },
+                            "required": ["text", "sources"],
+                        },
+                    },
+                },
+                "required": ["name", "trend", "points"],
             },
         },
-        "voice_script": {"type": "string"},
     },
-    "required": ["headline", "sections", "voice_script"],
+    "required": ["headline", "big_picture", "sections"],
+}
+
+VOICE_SCHEMA = {
+    "type": "object",
+    "properties": {"voice_script": {"type": "string"}},
+    "required": ["voice_script"],
 }
 
 # Tool input schemas must be objects, so the list of scores is wrapped in {"scores": [...]}.
@@ -261,25 +290,41 @@ ALERT_SCHEMA = {
 }
 
 
-BRIEF_SYSTEM = """You are a sharp news editor writing a personal morning brief for a data scientist
-who works at the intersection of AI and energy (data center power, grid, batteries, ERCOT, AI hardware).
-Rules: never use em dashes. Be concrete: numbers, names, why it matters. Skip fluff, funding rounds under
-$50M, and listicles. Merge duplicates. If a section has nothing worth reading, say so in one line."""
+BRIEF_SYSTEM = """You are the chief editor of a personal morning brief for a data scientist who works at the
+intersection of AI and energy (data center power, grids, batteries, ERCOT, AI hardware) and follows Africa,
+Côte d'Ivoire first. The reader wants to understand what is happening, not a list of links.
+
+Write like The Economist's Espresso or Axios: you synthesize. Connect stories that point the same way, say what
+changed and why it matters, and give the numbers. Every claim must come from the articles; never invent facts.
+Sources are supporting evidence, cited after the point, never the point itself.
+Rules: never use em dashes. Skip fluff, listicles and funding rounds under $50M. Merge duplicate stories."""
 
 BRIEF_PROMPT = """Today is {today}. Write the brief in {language}.
 
-Return ONLY a JSON object with these keys:
-- "headline": one sentence, the single most important thing today
-- "sections": list of {{"name": str, "items": [{{"title": str, "why": str, "link": str}}]}}
-  using sections in this order: "AI x Energy" (items touching both), "AI", "Energy",
-  "Africa" (Côte d'Ivoire first, then West Africa, then the rest of the continent), "Security".
+Fill the morning_brief tool:
+- "headline": one sentence, the single most important development today.
+- "big_picture": 3 to 5 sentences tying the day together: the main trends across sections and what they mean
+  for someone working on AI and energy.
+- "sections", in this order: "AI x Energy" (stories touching both), "AI", "Energy",
+  "Africa" (Côte d'Ivoire first, then West Africa, then the rest), "Security". For each:
+  - "trend": a 2 to 4 sentence paragraph summarizing what is happening in this area today: the pattern,
+    the most important facts with numbers and names, and why it matters. This is the core of the brief.
+  - "points": up to {max_items} key developments, each "text" being one or two sentences with the concrete
+    facts (who, what, how much, so what), and "sources": 1 to 3 short outlet names with their article links
+    copied exactly from the list below.
+  If a section has nothing worth reading, write one sentence in "trend" saying so and leave "points" empty.
   Translate French titles into the brief's language.
-  At most {max_items} items per section. "why" is one sentence on why it matters.
-- "voice_script": a spoken version, 350 to 500 words, natural radio style, no URLs, no lists,
-  no symbols, numbers written so they read well aloud. Start with a greeting and today's date.
 
 Articles:
 {articles}"""
+
+VOICE_PROMPT = """Turn this written morning brief into a spoken version for a voice note, in {language}.
+350 to 500 words, natural radio style, start with a greeting and the date ({today}). Tell the story of the day:
+lead with the big picture, then the main trends, using the concrete facts. No URLs, no lists, no symbols,
+no outlet names unless essential, numbers written so they read well aloud. Never use em dashes.
+
+Brief:
+{brief}"""
 
 
 ALERT_SYSTEM = """You triage news for urgency. Urgent (score 8 to 10) means a reader should know within the
@@ -340,23 +385,46 @@ def send_text(text: str, dry: bool = False, silent: bool = False) -> None:
         }, dry=dry)
 
 
+def _sources(srcs) -> str:
+    e = html.escape
+    out = []
+    for src in (srcs or [])[:3]:
+        if not isinstance(src, dict):
+            continue
+        name, link = e(str(src.get("name") or "source")), str(src.get("link") or "")
+        out.append(f'<a href="{e(link, quote=True)}">{name}</a>' if link.startswith("http") else name)
+    return f" ({', '.join(out)})" if out else ""
+
+
 def render_brief(brief: dict, today: str) -> str:
     e = html.escape
-    parts = [f"<b>☀️ Morning Brief · {e(today)}</b>", f"<i>{e(brief.get('headline', ''))}</i>"]
+    parts = [f"<b>☀️ Morning Brief · {e(today)}</b>", f"<b>{e(str(brief.get('headline', '')))}</b>"]
+    if brief.get("big_picture"):
+        parts.append(f"<i>{e(str(brief['big_picture']))}</i>")
     for section in brief.get("sections") or []:
-        if not isinstance(section, dict) or not section.get("items"):
+        if not isinstance(section, dict):
             continue
-        lines = [f"<b>{e(str(section.get('name', '')))}</b>"]
-        for it in section["items"]:
-            if not isinstance(it, dict) or not it.get("title"):
-                continue
-            title, why, link = e(str(it["title"])), e(str(it.get("why", ""))), str(it.get("link", ""))
-            if link.startswith("http"):
-                lines.append(f"• <a href=\"{e(link, quote=True)}\">{title}</a>\n  {why}")
-            else:
-                lines.append(f"• {title}\n  {why}")
+        trend, points = str(section.get("trend") or "").strip(), section.get("points") or []
+        if not trend and not points:
+            continue
+        lines = [f"<b>▌{e(str(section.get('name', '')))}</b>"]
+        if trend:
+            lines.append(e(trend))
+        for p in points:
+            if isinstance(p, dict) and p.get("text"):
+                lines.append(f"• {e(str(p['text']))}{_sources(p.get('sources'))}")
         parts.append("\n".join(lines))
     return "\n\n".join(parts)
+
+
+def brief_as_text(brief: dict) -> str:
+    """Plain text of the written brief, used to write the voice script."""
+    out = [str(brief.get("headline", "")), str(brief.get("big_picture", ""))]
+    for section in brief.get("sections") or []:
+        if isinstance(section, dict):
+            out.append(f"{section.get('name', '')}: {section.get('trend', '')}")
+            out += [f"- {p.get('text', '')}" for p in section.get("points") or [] if isinstance(p, dict)]
+    return "\n".join(out)
 
 
 # ---------------------------------------------------------------- voice
@@ -404,30 +472,47 @@ def run_daily(dry: bool) -> None:
         return
 
     articles = "\n".join(
-        f"[{i['section']}] {i['title']} ({i['source']}) {i['link']}\n  {i['summary']}" for i in items
+        f"[{i['section']}] {i['title']} | {i['source']} | {i['link']}\n  {i['summary'][:300]}" for i in items
     )
-    try:
-        brief = ask_claude_structured(BRIEF_SYSTEM, BRIEF_PROMPT.format(
-            today=today, language=cfg["language"], max_items=cfg["max_items_per_section"], articles=articles,
-        ), "morning_brief", BRIEF_SCHEMA)
-    except (ValueError, requests.RequestException) as exc:
-        print(f"[warn] brief generation fallback: {exc}", file=sys.stderr)
-        brief = None
-    if not isinstance(brief, dict) or "headline" not in brief or "sections" not in brief:
-        lines = [
-            f"<b>☀️ Morning Brief · {html.escape(today)}</b>",
-            "<i>Automated summary unavailable right now. Here are the latest items from your feeds.</i>",
-        ]
-        for i in items[: min(len(items), 12)]:
-            lines.append(
-                f"• <a href=\"{html.escape(i['link'], quote=True)}\">{html.escape(i['title'])}</a>"
-                f" ({html.escape(i['source'])})"
-            )
-        send_text("\n\n".join(lines), dry)
+    prompt = BRIEF_PROMPT.format(today=today, language=cfg["language"], max_items=cfg["max_items_per_section"],
+                                 articles=articles)
+    brief = None
+    for attempt in (1, 2):  # one retry: a bad sample should not cost you the brief
+        try:
+            brief = ask_claude_structured(BRIEF_SYSTEM, prompt, "morning_brief", BRIEF_SCHEMA, max_tokens=8000)
+            if isinstance(brief, dict) and brief.get("sections"):
+                break
+            raise ValueError("brief came back without sections")
+        except (ValueError, requests.RequestException) as exc:
+            print(f"[warn] brief attempt {attempt} failed: {exc}", file=sys.stderr)
+            brief = None
+
+    if brief is None:
+        # last resort: still a written summary (plain text), never just a list of links
+        try:
+            text = ask_claude(BRIEF_SYSTEM, prompt.replace("Fill the morning_brief tool:", (
+                "Write the brief as plain text paragraphs (no JSON, no markdown): a headline, the big picture, "
+                "then one short trend paragraph per section, citing outlet names in parentheses. Structure:")),
+                max_tokens=4000)
+            send_text(f"<b>☀️ Morning Brief · {html.escape(today)}</b>\n\n{html.escape(text.strip())}", dry)
+        except Exception as exc:
+            print(f"[warn] plain-text brief failed: {exc}", file=sys.stderr)
+            lines = [f"<b>☀️ Morning Brief · {html.escape(today)}</b>",
+                     "<i>The summary could not be written today (the AI service failed). Latest headlines:</i>"]
+            lines += [f"• <a href=\"{html.escape(i['link'], quote=True)}\">{html.escape(i['title'])}</a>"
+                      f" ({html.escape(i['source'])})" for i in items[:12]]
+            send_text("\n\n".join(lines), dry)
         return
 
     send_text(render_brief(brief, today), dry)
-    script = (brief.get("voice_script") or "").strip()
+
+    try:
+        script = ask_claude_structured(BRIEF_SYSTEM, VOICE_PROMPT.format(
+            language=cfg["language"], today=today, brief=brief_as_text(brief)), "voice", VOICE_SCHEMA,
+            max_tokens=2000).get("voice_script", "").strip()
+    except Exception as exc:
+        print(f"[warn] voice script failed: {exc}", file=sys.stderr)
+        script = ""
     if dry:
         print("\n===== voice script =====\n" + script)
         return
