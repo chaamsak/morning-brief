@@ -1,4 +1,27 @@
 {
- "alerted": {},
- "scored": {}
+ "alerted": {
+  "81664d10609cb740": {
+   "at": "2026-11-28T03:05:47.084010+00:00",
+   "title": "CVE-2026-120705: OSGeo GeoServer actively exploited"
+  },
+  "a87f4684dbded3e5": {
+   "at": "2026-11-28T03:05:47.084010+00:00",
+   "title": "CVE-2026-129243: OSGeo GeoServer actively exploited"
+  },
+  "b7fb9768344b518f": {
+   "at": "2026-11-28T03:05:47.084010+00:00",
+   "title": "CVE-2026-136716: Drupal Core actively exploited"
+  }
+ },
+ "scored": {
+  "81664d10609cb740": {
+   "at": "2026-11-28T03:05:47.084010+00:00"
+  },
+  "a87f4684dbded3e5": {
+   "at": "2026-11-28T03:05:47.084010+00:00"
+  },
+  "b7fb9768344b518f": {
+   "at": "2026-11-28T03:05:47.084010+00:00"
+  }
+ }
 }
