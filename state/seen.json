@@ -1,9 +1,5 @@
 {
  "alerted": {
-  "f40785dd4ecd25d2": {
-   "at": "2026-12-16T05:09:02.448946+00:00",
-   "title": "CVE-2026-123903: Broadcom VMware vCenter Server actively exploited"
-  },
   "bded8154ecec102d": {
    "at": "2026-12-16T16:13:47.244211+00:00",
    "title": "CISA warns of critical VMware vCenter Server flaw exploited in attacks"
@@ -58,15 +54,6 @@
   }
  },
  "scored": {
-  "244b9197c2f15eb2": {
-   "at": "2026-12-16T05:09:02.448946+00:00"
-  },
-  "99120f8c06775be1": {
-   "at": "2026-12-16T05:09:02.448946+00:00"
-  },
-  "f40785dd4ecd25d2": {
-   "at": "2026-12-16T05:09:02.448946+00:00"
-  },
   "5478da9df2df01ce": {
    "at": "2026-12-16T16:13:47.244211+00:00"
   },
