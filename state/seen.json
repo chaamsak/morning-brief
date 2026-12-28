@@ -15,6 +15,10 @@
   "51ff8c4107c245ef": {
    "at": "2026-12-25T16:15:14.106856+00:00",
    "title": "Coinbase exploited for more than $80 million through deposit-processing bug"
+  },
+  "e0e651f89c24770b": {
+   "at": "2026-12-28T07:44:14.199551+00:00",
+   "title": "Halo Takes Its Entire Hosted PSA Platform Offline After a No-Login Exploit for HaloPSA Goes Public"
   }
  },
  "scored": {
@@ -647,6 +651,21 @@
   },
   "7159ae83f9f0dffc": {
    "at": "2026-12-27T20:55:03.923220+00:00"
+  },
+  "b8ecf05da1d9f2e9": {
+   "at": "2026-12-28T07:44:14.199551+00:00"
+  },
+  "28c1c0e3862a227a": {
+   "at": "2026-12-28T07:44:14.199551+00:00"
+  },
+  "e0e651f89c24770b": {
+   "at": "2026-12-28T07:44:14.199551+00:00"
+  },
+  "a727453645f84265": {
+   "at": "2026-12-28T07:44:14.199551+00:00"
+  },
+  "1535b36aa7acfbbb": {
+   "at": "2026-12-28T07:44:14.199551+00:00"
   }
  }
 }
